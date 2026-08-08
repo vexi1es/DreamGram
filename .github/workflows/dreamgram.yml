@@ -45,24 +45,19 @@ jobs:
           df -h /
           ls -d /Applications/Xcode_*.app 2>/dev/null || true
 
-      # Главный риск Фазы 0 — место на диске. Лишние Xcode занимают
-      # десятки гигабайт, а нужен ровно один, указанный в versions.json.
-      - name: Освободить диск
-        run: |
-          set -eu
-          XCODE_VERSION="$(python3 -c "import json;print(json.load(open('versions.json'))['xcode'])")"
-          echo "Оставляем Xcode $XCODE_VERSION"
-          for app in /Applications/Xcode_*.app; do
-            if [ "$app" = "/Applications/Xcode_${XCODE_VERSION}.app" ]; then
-              echo "  keep   $app"
-            else
-              echo "  remove $app"
-              sudo rm -rf "$app" || true
-            fi
-          done
-          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches || true
-          echo "--- после очистки ---"
-          df -h /
+      # Здесь был шаг, удалявший лишние Xcode ради места на диске.
+      # Удалён по двум причинам, обе выяснились на первом же запуске:
+      #
+      # 1. Место не проблема: на раннере 320 ГБ и 95 ГБ свободно до всякой
+      #    очистки, а сборке столько не нужно.
+      # 2. Очистка ломала сборку. /Applications/Xcode.app — символическая
+      #    ссылка на версию по умолчанию, и её удаление оставляло битую
+      #    ссылку. Для сборки под устройство dav1d берёт crossfile
+      #    third-party/dav1d/dav1d/package/crossfiles/arm64-iPhoneOS.meson,
+      #    где путь к SDK прописан жёстко именно как /Applications/Xcode.app/...
+      #    Подстановка через `xcode-select -p` в build-dav1d-bazel.sh есть
+      #    только в ветках sim_arm64 и macos_arm64, для arm64 её нет.
+      #    Итог: clang терял sysroot и не находил даже <string.h>.
 
       - name: Выбрать Xcode
         run: |
