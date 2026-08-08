@@ -1,0 +1,150 @@
+name: DreamGram Build
+
+# Отдельный файл, а не правка .github/workflows/build.yml из апстрима —
+# так он никогда не даст конфликт при merge новых версий Telegram.
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Конфигурация Bazel
+        default: release_arm64
+        type: choice
+        options:
+          - release_arm64
+          - debug_arm64
+  push:
+    branches:
+      - master
+      - 'ci/**'
+    paths-ignore:
+      - '**.md'
+      - 'dreamgram/**'
+
+concurrency:
+  group: dreamgram-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Диагностика раннера
+        run: |
+          set -x
+          sw_vers
+          uname -m
+          df -h /
+          ls -d /Applications/Xcode_*.app 2>/dev/null || true
+
+      # Главный риск Фазы 0 — место на диске. Лишние Xcode занимают
+      # десятки гигабайт, а нужен ровно один, указанный в versions.json.
+      - name: Освободить диск
+        run: |
+          set -eu
+          XCODE_VERSION="$(python3 -c "import json;print(json.load(open('versions.json'))['xcode'])")"
+          echo "Оставляем Xcode $XCODE_VERSION"
+          for app in /Applications/Xcode_*.app; do
+            if [ "$app" = "/Applications/Xcode_${XCODE_VERSION}.app" ]; then
+              echo "  keep   $app"
+            else
+              echo "  remove $app"
+              sudo rm -rf "$app" || true
+            fi
+          done
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches || true
+          echo "--- после очистки ---"
+          df -h /
+
+      - name: Выбрать Xcode
+        run: |
+          set -eu
+          XCODE_VERSION="$(python3 -c "import json;print(json.load(open('versions.json'))['xcode'])")"
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
+
+      # Подставные профили в build-system/fake-codesigning жёстко привязаны к
+      # C67CF9S4VU.ph.telegra.Telegraph, поэтому bundle_id и team_id тут менять
+      # нельзя — сборка развалится на codesign. Свой bundle id проставит
+      # Sideloadly при переподписи на стороне пользователя.
+      # Из своего подставляем только api_id / api_hash.
+      - name: Подготовить конфигурацию сборки
+        id: config
+        env:
+          DG_API_ID: ${{ secrets.DREAMGRAM_API_ID }}
+          DG_API_HASH: ${{ secrets.DREAMGRAM_API_HASH }}
+        run: |
+          set -eu
+          CONFIG_PATH="$(python3 dreamgram/ci/make-configuration.py)"
+          echo "path=$CONFIG_PATH" >> "$GITHUB_OUTPUT"
+          if [ "$CONFIG_PATH" = "build-system/appstore-configuration.json" ]; then
+            echo "::warning::Секреты DREAMGRAM_API_ID / DREAMGRAM_API_HASH не заданы. Сборка идёт со стоковым api_id Telegram — артефакт годится ТОЛЬКО для проверки сборки, входить в аккаунт им нельзя."
+          else
+            echo "Собираем со своим api_id: $CONFIG_PATH"
+          fi
+
+      # Пути к исходникам попадают внутрь бинарника, поэтому каталог должен быть
+      # одинаковым от сборки к сборке. Это требование апстрима, не наша выдумка.
+      - name: Канонический каталог исходников
+        run: |
+          set -eux
+          sudo mkdir -p /Users/Shared
+          sudo rm -rf /Users/Shared/telegram-ios
+          cp -R "$GITHUB_WORKSPACE" /Users/Shared/
+          mv "/Users/Shared/$(basename "$GITHUB_WORKSPACE")" /Users/Shared/telegram-ios
+
+      - name: Сборка
+        run: |
+          set -eux
+          SOURCE_DIR=/Users/Shared/telegram-ios
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+          cd "$SOURCE_DIR"
+
+          BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+          APP_VERSION="$(python3 -c "import json;print(json.load(open('versions.json'))['app'])")"
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          BUILD_NUMBER="$((COMMIT_COUNT + BUILD_NUMBER_OFFSET))"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="${{ steps.config.outputs.path }}" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=${{ github.event.inputs.configuration || 'release_arm64' }} \
+            --buildNumber="$BUILD_NUMBER"
+
+      - name: Собрать артефакты
+        run: |
+          set -eux
+          cd /Users/Shared/telegram-ios
+          OUTPUT_PATH="build/artifacts"
+          rm -rf "$OUTPUT_PATH"
+          mkdir -p "$OUTPUT_PATH"
+          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
+            cp "$f" "$OUTPUT_PATH/DreamGram.ipa"
+          done
+          ls -lh "$OUTPUT_PATH"
+
+      - name: Выгрузить IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: DreamGram-${{ env.APP_VERSION }}-${{ env.BUILD_NUMBER }}
+          path: /Users/Shared/telegram-ios/build/artifacts/DreamGram.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Диск после сборки
+        if: always()
+        run: df -h /
